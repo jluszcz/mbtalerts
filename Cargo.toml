@@ -19,7 +19,7 @@ chrono = "0.4"
 chrono-tz = "0.10"
 clap = { version = "4", features = ["derive"] }
 futures = "0.3"
-gcp_auth = "0.12"
+gcp_auth = "0.13"
 jluszcz_rust_utils = { git = "https://github.com/jluszcz/rust-utils", features = ["bedrock", "cli", "lambda", "query"] }
 lambda_runtime = "1"
 log = "0.4"
