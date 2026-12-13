@@ -17,8 +17,6 @@ variable "calendar_ids" {
   default = ""
 }
 
-variable "service_acct_key" {}
-
 provider "aws" {
   region = var.aws_region
 }
@@ -66,19 +64,16 @@ resource "aws_iam_role_policy_attachment" "bedrock" {
 }
 
 module "lambda" {
-  source = "git::https://github.com/jluszcz/lambda-utils.git?ref=v1.0.0"
+  source = "git::https://github.com/jluszcz/lambda-utils.git?ref=v1.1.0"
 
   name              = "mbtalerts"
   description       = "Sync MBTA Alerts against Google Calendars"
   github_repository = "jluszcz/mbtalerts"
   timeout           = 60
 
-  environment = merge(
-    {
-      GOOGLE_SERVICE_ACCOUNT_KEY = var.service_acct_key
-    },
-    var.calendar_ids != "" ? { GOOGLE_CALENDAR_IDS = var.calendar_ids } : { GOOGLE_CALENDAR_ID = var.calendar_id }
-  )
+  environment = var.calendar_ids != "" ? { GOOGLE_CALENDAR_IDS = var.calendar_ids } : { GOOGLE_CALENDAR_ID = var.calendar_id }
+
+  secrets = ["GOOGLE_SERVICE_ACCOUNT_KEY"]
 }
 
 moved {
