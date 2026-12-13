@@ -84,9 +84,10 @@ The function, its execution role and log group, its errors alarm and the GitHub 
 triggers are declared here. The deploy role trusts `refs/heads/main` only, so a workflow on any other branch cannot
 assume it. The alarm mails the account's `alarms` SNS topic, which lives in the AmazonWebServices repo.
 
-**The Lambda's model is `bedrock_model_id` in `mbtalerts.tf`.** The lambda-utils module turns that one value into
-both the IAM grant and the function's `BEDROCK_MODEL_ID`, so changing the model is that line plus an apply;
-`jluszcz_rust_utils::bedrock::DEFAULT_MODEL_ID` applies only to local runs. Failures are still silent —
+**The Lambda's model is the account-wide `/bedrock/model-id` SSM parameter**, set in the AmazonWebServices repo.
+`bedrock = true` in `mbtalerts.tf` makes the lambda-utils module read it at plan time into both the IAM grant and the
+function's `BEDROCK_MODEL_ID`, so a model change reaches this Lambda only on its next apply here. Local runs read the
+parameter directly. Failures are still silent —
 `generate_or_fallback` swallows Bedrock errors into `event_summary` — and that includes Bedrock refusing the model for
 the whole account ("is not available for this account"), which IAM can't fix. The only symptom is AI titles missing
 from the calendar, so confirm a model change against the Lambda's logs.
