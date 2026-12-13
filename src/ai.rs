@@ -10,9 +10,10 @@ use crate::summary::strip_line_prefix;
 
 /// Per-call budget. Alerts are summarized one after another inside a 60s
 /// Lambda; a slow model falls back to `event_summary` rather than eating it.
-/// Deliberately loose: no one is waiting on this, and Haiku 5.5 thinks before
-/// it answers. A miss costs more than the call, because an event written
-/// without an AI title is rewritten, and re-summarized, on every later run.
+/// Deliberately loose: no one is waiting on this, and the configured model may
+/// think before it answers. A miss costs more than the call, because an event
+/// written without an AI title is rewritten, and re-summarized, on every later
+/// run.
 const BEDROCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct BedrockSummarizer {
