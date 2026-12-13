@@ -195,7 +195,7 @@ impl CalendarClient {
         ai_summary_raw: Option<&str>,
     ) -> Result<()> {
         let events_url = format!("{CAL_API}/{calendar_id}/events");
-        let event_id = event_id(alert);
+        let event_id = event_id(calendar_id, alert);
         let mut body = event_body(alert, summary, ai_summary_raw)?;
         body["id"] = json!(event_id);
 
@@ -326,15 +326,22 @@ fn calendar_ids_by_alert<'a, 'c>(
         .collect()
 }
 
-/// The id an alert's event is created under in every calendar.
+/// The id an alert's event is created under in `calendar_id`.
 ///
 /// Google accepts only base32hex characters (`0-9`, `a-v`), 5 to 1024 of
-/// them. MBTA alert ids are numeric today, but hex-encoding keeps any id valid,
-/// and hex is a subset of base32hex.
-fn event_id(alert: &Alert) -> String {
-    let hex: String = alert.id.bytes().map(|b| format!("{b:02x}")).collect();
+/// them. Hex-encoding keeps any calendar and alert id valid, since hex is a
+/// subset of base32hex.
+///
+/// The calendar is part of the id because one alert can land in several
+/// calendars, and Google may reserve an event id beyond the calendar that used
+/// it; a shared id would then 409 in every calendar after the first. Calendar
+/// ids run to tens of characters, so the hex stays far below the 1024 limit.
+fn event_id(calendar_id: &str, alert: &Alert) -> String {
+    format!("mbta{}{}", hex(calendar_id), hex(&alert.id))
+}
 
-    format!("mbta{hex}")
+fn hex(s: &str) -> String {
+    s.bytes().map(|b| format!("{b:02x}")).collect()
 }
 
 fn is_status(error: &anyhow::Error, status: StatusCode) -> bool {
@@ -703,7 +710,7 @@ mod test {
 
     #[test]
     fn test_event_id_uses_only_base32hex_characters() {
-        let id = event_id(&make_alert_no_period("Red", "DELAY"));
+        let id = event_id("cal-a", &make_alert_no_period("Red", "DELAY"));
 
         assert!(
             id.chars()
@@ -717,15 +724,22 @@ mod test {
     fn test_event_id_is_stable_per_alert() {
         let alert = make_alert_no_period("Red", "DELAY");
 
-        assert_eq!(event_id(&alert), event_id(&alert));
+        assert_eq!(event_id("cal-a", &alert), event_id("cal-a", &alert));
     }
 
     #[test]
     fn test_event_id_differs_between_alerts() {
         assert_ne!(
-            event_id(&make_alert("Red", "DELAY", None, None)),
-            event_id(&make_alert_no_period("Red", "DELAY"))
+            event_id("cal-a", &make_alert("Red", "DELAY", None, None)),
+            event_id("cal-a", &make_alert_no_period("Red", "DELAY"))
         );
+    }
+
+    #[test]
+    fn test_event_id_differs_between_calendars() {
+        let alert = make_alert_no_period("Red", "DELAY");
+
+        assert_ne!(event_id("cal-a", &alert), event_id("cal-b", &alert));
     }
 
     // --- is_status ---
