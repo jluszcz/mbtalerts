@@ -79,6 +79,11 @@ On a push to `main`, CI deploys the Lambda code. Terraform is **never applied** 
 
 The Terraform check is deliberately absent from `on.push.paths`. That filter gates the *whole* workflow, and `package`/`deploy` are gated only by `if: github.event_name == 'push'` — listing `.tf` there would make a Terraform-only push to `main` deploy the Lambda. The `pull_request` trigger has no path filter, so the check still runs on every PR, which is where it gates.
 
+The function, its execution role and log group, its errors alarm and the GitHub deploy role come from the
+[`lambda-utils`](https://github.com/jluszcz/lambda-utils) Terraform module; only this function's own policies and
+triggers are declared here. The deploy role trusts `refs/heads/main` only, so a workflow on any other branch cannot
+assume it. The alarm mails the account's `alarms` SNS topic, which lives in the AmazonWebServices repo.
+
 **The Bedrock model is coupled across two repositories.** The IAM policy in `mbtalerts.tf` pins both the foundation
 model and inference profile ARNs, but the default model id lives in `jluszcz_rust_utils::bedrock::DEFAULT_MODEL_ID`.
 Bumping it there silently re-points this Lambda, and the pinned ARNs reject it. Nothing fails loudly —
