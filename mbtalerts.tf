@@ -51,17 +51,16 @@ moved {
 }
 
 module "lambda" {
-  source = "git::https://github.com/jluszcz/lambda-utils.git?ref=v1.2.0"
+  source = "git::https://github.com/jluszcz/lambda-utils.git?ref=v1.3.0"
 
   name              = "mbtalerts"
   description       = "Sync MBTA Alerts against Google Calendars"
   github_repository = "jluszcz/mbtalerts"
   timeout           = 60
 
-  # Both the IAM grant and the BEDROCK_MODEL_ID the function reads come from
-  # this line; rust-utils' DEFAULT_MODEL_ID only matters for local runs.
-  # Haiku 4.5 because AWS hasn't granted this account Haiku 5.5 or GPT-6 Luna.
-  bedrock_model_id = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+  # The account's shared model, from the AmazonWebServices repo's
+  # /bedrock/model-id parameter, read at plan time.
+  bedrock = true
 
   environment = var.calendar_ids != "" ? { GOOGLE_CALENDAR_IDS = var.calendar_ids } : { GOOGLE_CALENDAR_ID = var.calendar_id }
 
