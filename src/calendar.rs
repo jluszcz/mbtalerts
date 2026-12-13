@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use gcp_auth::{CustomServiceAccount, TokenProvider};
-use jluszcz_rust_utils::query;
+use jluszcz_rust_utils::{query, ssm};
 use log::{debug, info, warn};
 use reqwest::{Client, Response};
 use serde::Deserialize;
@@ -109,8 +109,7 @@ fn parse_calendar_ids(json_str: &str) -> Result<CalendarConfig> {
 
 impl CalendarClient {
     pub async fn from_env() -> Result<Self> {
-        let key_json = std::env::var("GOOGLE_SERVICE_ACCOUNT_KEY")
-            .context("GOOGLE_SERVICE_ACCOUNT_KEY env var not set")?;
+        let key_json = ssm::secret("GOOGLE_SERVICE_ACCOUNT_KEY").await?;
         let token_provider: Arc<dyn TokenProvider> =
             Arc::new(CustomServiceAccount::from_json(&key_json)?);
 
