@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use gcp_auth::{CustomServiceAccount, TokenProvider};
 use jluszcz_rust_utils::{query, ssm};
 use log::{debug, info, warn};
-use reqwest::{Client, Response};
+use reqwest::{Client, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -174,6 +174,19 @@ impl CalendarClient {
         Ok(events)
     }
 
+    /// Creates the alert's event under its deterministic [`event_id`], so a
+    /// create whose response was lost can't leave a second event behind: a
+    /// repeat is a 409, not a duplicate.
+    ///
+    /// A 409 also means the id was used before — an earlier run's create that
+    /// did land, or an event deleted when the alert lapsed (Google keeps
+    /// deleted events' ids reserved). Either way the event is overwritten in
+    /// place and marked confirmed, which restores a deleted one.
+    ///
+    /// If that id can't be written either — Google purged the deleted event,
+    /// or someone moved it to another calendar — the event is created under a
+    /// Google-assigned id instead. Otherwise the alert would hit the same 409
+    /// on every run and stall the rest of its calendar's sync behind it.
     async fn create_event(
         &self,
         calendar_id: &str,
@@ -182,11 +195,47 @@ impl CalendarClient {
         ai_summary_raw: Option<&str>,
     ) -> Result<()> {
         let events_url = format!("{CAL_API}/{calendar_id}/events");
-        let body = event_body(alert, summary, ai_summary_raw)?;
-        self.send_authenticated(self.client.post(&events_url).json(&body))
-            .await?;
-        info!("Created calendar event for alert {}", alert.id);
-        Ok(())
+        let event_id = event_id(calendar_id, alert);
+        let mut body = event_body(alert, summary, ai_summary_raw)?;
+        body["id"] = json!(event_id);
+
+        match self
+            .send_authenticated(self.client.post(&events_url).json(&body))
+            .await
+        {
+            Ok(_) => {
+                info!("Created calendar event {event_id} for alert {}", alert.id);
+                Ok(())
+            }
+            Err(e) if is_status(&e, StatusCode::CONFLICT) => {
+                info!(
+                    "Event {event_id} for alert {} already exists; restoring it",
+                    alert.id
+                );
+                body["status"] = json!("confirmed");
+                let event_url = format!("{events_url}/{event_id}");
+
+                match self
+                    .send_authenticated(self.client.put(&event_url).json(&body))
+                    .await
+                {
+                    Err(e)
+                        if is_status(&e, StatusCode::NOT_FOUND)
+                            || is_status(&e, StatusCode::GONE) =>
+                    {
+                        warn!("Event {event_id} can't be restored ({e:#}); creating a new one");
+                        if let Some(fields) = body.as_object_mut() {
+                            fields.remove("id");
+                        }
+                        self.send_authenticated(self.client.post(&events_url).json(&body))
+                            .await?;
+                        Ok(())
+                    }
+                    result => result.map(|_| ()),
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     async fn update_event(
@@ -277,6 +326,30 @@ fn calendar_ids_by_alert<'a, 'c>(
         .collect()
 }
 
+/// The id an alert's event is created under in `calendar_id`.
+///
+/// Google accepts only base32hex characters (`0-9`, `a-v`), 5 to 1024 of
+/// them. Hex-encoding keeps any calendar and alert id valid, since hex is a
+/// subset of base32hex.
+///
+/// The calendar is part of the id because one alert can land in several
+/// calendars, and Google may reserve an event id beyond the calendar that used
+/// it; a shared id would then 409 in every calendar after the first. Calendar
+/// ids run to tens of characters, so the hex stays far below the 1024 limit.
+fn event_id(calendar_id: &str, alert: &Alert) -> String {
+    format!("mbta{}{}", hex(calendar_id), hex(&alert.id))
+}
+
+fn hex(s: &str) -> String {
+    s.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+fn is_status(error: &anyhow::Error, status: StatusCode) -> bool {
+    error
+        .downcast_ref::<query::HttpError>()
+        .is_some_and(|e| e.status == status)
+}
+
 pub async fn sync_alerts(alerts: &Alerts, cal: &CalendarClient) -> Result<()> {
     let calendar_ids: HashSet<&str> = match &cal.config {
         CalendarConfig::Single(id) => std::iter::once(id.as_str()).collect(),
@@ -315,12 +388,36 @@ pub async fn sync_alerts(alerts: &Alerts, cal: &CalendarClient) -> Result<()> {
                     .is_some_and(|ids| ids.contains(&calendar_id))
             })
             .collect();
-        async move { sync_calendar(cal, calendar_id, &cal_alerts).await }
+        async move {
+            (
+                calendar_id,
+                sync_calendar(cal, calendar_id, &cal_alerts).await,
+            )
+        }
     });
 
-    futures::future::try_join_all(tasks).await?;
+    // Every calendar runs to completion: one failing (a revoked share, say)
+    // shouldn't cancel the others partway through their writes.
+    let failures: Vec<String> = futures::future::join_all(tasks)
+        .await
+        .into_iter()
+        .filter_map(|(calendar_id, result)| {
+            result.err().map(|e| {
+                warn!("Sync failed for calendar {calendar_id}: {e:#}");
+                calendar_id.to_owned()
+            })
+        })
+        .collect();
 
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "Sync failed for {} calendar(s): {}",
+            failures.len(),
+            failures.join(", ")
+        ))
+    }
 }
 
 fn line_prefix_for_alert(
@@ -607,6 +704,79 @@ mod test {
             .route(route)
             .effect(effect)
             .build()
+    }
+
+    // --- event_id ---
+
+    #[test]
+    fn test_event_id_uses_only_base32hex_characters() {
+        let id = event_id("cal-a", &make_alert_no_period("Red", "DELAY"));
+
+        assert!(
+            id.chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='v').contains(&c)),
+            "{id}"
+        );
+        assert!((5..=1024).contains(&id.len()), "{id}");
+    }
+
+    #[test]
+    fn test_event_id_is_stable_per_alert() {
+        let alert = make_alert_no_period("Red", "DELAY");
+
+        assert_eq!(event_id("cal-a", &alert), event_id("cal-a", &alert));
+    }
+
+    #[test]
+    fn test_event_id_differs_between_alerts() {
+        assert_ne!(
+            event_id("cal-a", &make_alert("Red", "DELAY", None, None)),
+            event_id("cal-a", &make_alert_no_period("Red", "DELAY"))
+        );
+    }
+
+    #[test]
+    fn test_event_id_differs_between_calendars() {
+        let alert = make_alert_no_period("Red", "DELAY");
+
+        assert_ne!(event_id("cal-a", &alert), event_id("cal-b", &alert));
+    }
+
+    // --- is_status ---
+
+    fn http_error(status: StatusCode) -> anyhow::Error {
+        anyhow::Error::new(query::HttpError {
+            status,
+            url: "https://example.com/events".parse().unwrap(),
+            body: String::new(),
+        })
+    }
+
+    #[test]
+    fn test_status_is_recognized() {
+        assert!(is_status(
+            &http_error(StatusCode::CONFLICT),
+            StatusCode::CONFLICT
+        ));
+    }
+
+    #[test]
+    fn test_other_statuses_do_not_match() {
+        assert!(!is_status(
+            &http_error(StatusCode::NOT_FOUND),
+            StatusCode::CONFLICT
+        ));
+        assert!(!is_status(
+            &anyhow!("transport error"),
+            StatusCode::CONFLICT
+        ));
+    }
+
+    #[test]
+    fn test_status_is_recognized_through_context() {
+        let error = http_error(StatusCode::CONFLICT).context("create_event");
+
+        assert!(is_status(&error, StatusCode::CONFLICT));
     }
 
     // --- next_date ---

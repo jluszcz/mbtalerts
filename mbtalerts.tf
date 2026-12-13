@@ -40,36 +40,27 @@ resource "aws_lambda_permission" "cw_execution" {
   source_arn    = aws_cloudwatch_event_rule.schedule.arn
 }
 
-data "aws_iam_policy_document" "bedrock" {
-  statement {
-    actions = ["bedrock:InvokeModel"]
-    # Cross-region inference profiles route through multiple regions, so the wildcard region is required.
-    # Both the foundation model and inference profile ARNs are needed: the profile is what gets invoked,
-    # and it in turn routes to the underlying foundation model.
-    resources = [
-      "arn:aws:bedrock:*::foundation-model/anthropic.claude-haiku-5-5",
-      "arn:aws:bedrock:*:*:inference-profile/us.anthropic.claude-haiku-5-5",
-    ]
-  }
+moved {
+  from = aws_iam_policy.bedrock
+  to   = module.lambda.aws_iam_policy.bedrock[0]
 }
 
-resource "aws_iam_policy" "bedrock" {
-  name   = "mbtalerts.bedrock"
-  policy = data.aws_iam_policy_document.bedrock.json
-}
-
-resource "aws_iam_role_policy_attachment" "bedrock" {
-  role       = module.lambda.role_name
-  policy_arn = aws_iam_policy.bedrock.arn
+moved {
+  from = aws_iam_role_policy_attachment.bedrock
+  to   = module.lambda.aws_iam_role_policy_attachment.bedrock[0]
 }
 
 module "lambda" {
-  source = "git::https://github.com/jluszcz/lambda-utils.git?ref=v1.1.0"
+  source = "git::https://github.com/jluszcz/lambda-utils.git?ref=v1.2.0"
 
   name              = "mbtalerts"
   description       = "Sync MBTA Alerts against Google Calendars"
   github_repository = "jluszcz/mbtalerts"
   timeout           = 60
+
+  # Both the IAM grant and the BEDROCK_MODEL_ID the function reads come from
+  # this line; rust-utils' DEFAULT_MODEL_ID only matters for local runs.
+  bedrock_model_id = "us.anthropic.claude-haiku-5-5"
 
   environment = var.calendar_ids != "" ? { GOOGLE_CALENDAR_IDS = var.calendar_ids } : { GOOGLE_CALENDAR_ID = var.calendar_id }
 
