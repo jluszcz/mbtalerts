@@ -58,6 +58,10 @@ current Eastern day, and the first sync of the next day extends them through the
 deliberately not in `event_state_hash`: an event whose end is out of date is never listed, so there is no hash to
 compare.
 
+**A withdrawn open-ended alert keeps its event**, which simply stops being extended: it is the record of the days the
+alert covered. `plan_calendar_sync` recognizes these by their all-day start, and still deletes one that hasn't started
+yet, as it does any timed event whose alert is withdrawn before its end.
+
 ### Testing
 
 Tests are pure: no HTTP mocking, no network, no AWS. Keep it that way — factor new logic into pure functions (see

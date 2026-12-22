@@ -47,8 +47,15 @@ struct EventList {
 #[derive(Debug, Deserialize)]
 struct CalendarEvent {
     id: String,
+    start: Option<EventStart>,
     #[serde(rename = "extendedProperties")]
     extended_properties: Option<ExtendedProperties>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EventStart {
+    /// Set only on all-day events; timed ones carry `dateTime` instead.
+    date: Option<NaiveDate>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -479,6 +486,9 @@ struct ExistingEvent {
     event_id: String,
     ai_summary: Option<String>,
     state_hash: Option<String>,
+    /// The first day of an all-day event, which is how `event_times` renders an
+    /// alert with no known end. `None` for a timed event.
+    all_day_start: Option<NaiveDate>,
 }
 
 /// Whether a Bedrock summarizer is configured for this run.
@@ -507,6 +517,7 @@ fn plan_calendar_sync<'a>(
     existing_by_alert_id: &HashMap<String, ExistingEvent>,
     alerts: &[&'a Alert],
     ai_summaries: AiSummaries,
+    today: NaiveDate,
 ) -> SyncPlan<'a> {
     let mut to_create = Vec::new();
     let mut to_update = Vec::new();
@@ -537,6 +548,10 @@ fn plan_calendar_sync<'a>(
     let to_delete = existing_by_alert_id
         .iter()
         .filter(|(alert_id, _)| !seen.contains(*alert_id))
+        // An alert with no known end is over once it is withdrawn, so its event
+        // stays as the record of the days it covered. One that never started
+        // has nothing to record.
+        .filter(|(_, existing)| existing.all_day_start.is_none_or(|start| start > today))
         .map(|(_, existing)| existing.event_id.clone())
         .collect();
 
@@ -559,6 +574,7 @@ async fn sync_calendar(cal: &CalendarClient, calendar_id: &str, alerts: &[&Alert
                     event_id: event.id.clone(),
                     ai_summary: event.ai_summary().map(str::to_owned),
                     state_hash: event.alert_state_hash().map(str::to_owned),
+                    all_day_start: event.start.as_ref().and_then(|start| start.date),
                 },
             );
         }
@@ -570,7 +586,7 @@ async fn sync_calendar(cal: &CalendarClient, calendar_id: &str, alerts: &[&Alert
         AiSummaries::Disabled
     };
 
-    let plan = plan_calendar_sync(&existing_by_alert_id, alerts, ai_summaries);
+    let plan = plan_calendar_sync(&existing_by_alert_id, alerts, ai_summaries, eastern_today());
 
     let mut writes: Vec<(String, BoxFuture<'_, Result<()>>)> = Vec::new();
 
@@ -1495,6 +1511,7 @@ mod test {
         private.insert("mbta_alert_id".to_owned(), "alert-123".to_owned());
         let event = CalendarEvent {
             id: "event-1".to_owned(),
+            start: None,
             extended_properties: Some(ExtendedProperties {
                 private: Some(private),
             }),
@@ -1507,6 +1524,7 @@ mod test {
         let private = HashMap::new();
         let event = CalendarEvent {
             id: "event-1".to_owned(),
+            start: None,
             extended_properties: Some(ExtendedProperties {
                 private: Some(private),
             }),
@@ -1518,6 +1536,7 @@ mod test {
     fn test_calendar_event_alert_id_no_extended_properties() {
         let event = CalendarEvent {
             id: "event-1".to_owned(),
+            start: None,
             extended_properties: None,
         };
         assert_eq!(event.alert_id(), None);
@@ -1527,6 +1546,7 @@ mod test {
     fn test_calendar_event_alert_id_no_private() {
         let event = CalendarEvent {
             id: "event-1".to_owned(),
+            start: None,
             extended_properties: Some(ExtendedProperties { private: None }),
         };
         assert_eq!(event.alert_id(), None);
@@ -1546,9 +1566,49 @@ mod test {
                 event_id: event_id.to_owned(),
                 ai_summary: ai_summary.map(str::to_owned),
                 state_hash: hash.map(str::to_owned),
+                all_day_start: None,
             },
         )]
         .into()
+    }
+
+    // --- withdrawn alerts ---
+
+    fn plan_withdrawal(all_day_start: Option<NaiveDate>) -> Vec<String> {
+        let mut existing = make_existing("alert-42", "event-1", None, Some("hash"));
+        existing.get_mut("alert-42").unwrap().all_day_start = all_day_start;
+        plan_calendar_sync(&existing, &[], AiSummaries::Disabled, day("2024-06-05")).to_delete
+    }
+
+    #[test]
+    fn test_plan_keeps_a_withdrawn_open_ended_event_that_has_started() {
+        assert!(plan_withdrawal(Some(day("2024-06-01"))).is_empty());
+        assert!(plan_withdrawal(Some(day("2024-06-05"))).is_empty());
+    }
+
+    #[test]
+    fn test_plan_deletes_a_withdrawn_open_ended_event_that_never_started() {
+        assert_eq!(plan_withdrawal(Some(day("2024-06-06"))), vec!["event-1"]);
+    }
+
+    #[test]
+    fn test_plan_deletes_a_withdrawn_timed_event() {
+        assert_eq!(plan_withdrawal(None), vec!["event-1"]);
+    }
+
+    #[test]
+    fn test_event_list_reads_all_day_and_timed_starts() {
+        let list: EventList = serde_json::from_value(json!({ "items": [
+            { "id": "a", "start": { "date": "2024-06-01" } },
+            { "id": "b", "start": { "dateTime": "2024-06-01T09:00:00-04:00" } },
+        ]}))
+        .unwrap();
+        let dates: Vec<_> = list
+            .items
+            .iter()
+            .map(|event| event.start.as_ref().unwrap().date)
+            .collect();
+        assert_eq!(dates, vec![Some(day("2024-06-01")), None]);
     }
 
     // --- event_state_hash ---
@@ -1605,7 +1665,12 @@ mod test {
             Some(&current_hash),
         );
 
-        let plan = plan_calendar_sync(&existing, &[&alert], AiSummaries::Enabled);
+        let plan = plan_calendar_sync(
+            &existing,
+            &[&alert],
+            AiSummaries::Enabled,
+            day("2024-06-01"),
+        );
 
         assert!(plan.to_create.is_empty(), "no creates expected");
         assert!(plan.to_update.is_empty(), "no updates expected");
@@ -1622,7 +1687,12 @@ mod test {
             Some("stale-hash"),
         );
 
-        let plan = plan_calendar_sync(&existing, &[&alert], AiSummaries::Enabled);
+        let plan = plan_calendar_sync(
+            &existing,
+            &[&alert],
+            AiSummaries::Enabled,
+            day("2024-06-01"),
+        );
 
         assert!(plan.to_create.is_empty());
         assert_eq!(plan.to_update.len(), 1);
@@ -1638,7 +1708,12 @@ mod test {
         let current_hash = event_state_hash(&alert);
         let existing = make_existing(&alert.id, "event-1", None, Some(&current_hash));
 
-        let plan = plan_calendar_sync(&existing, &[&alert], AiSummaries::Enabled);
+        let plan = plan_calendar_sync(
+            &existing,
+            &[&alert],
+            AiSummaries::Enabled,
+            day("2024-06-01"),
+        );
 
         assert!(plan.to_create.is_empty());
         assert_eq!(plan.to_update.len(), 1);
@@ -1652,7 +1727,12 @@ mod test {
         let current_hash = event_state_hash(&alert);
         let existing = make_existing(&alert.id, "event-1", None, Some(&current_hash));
 
-        let plan = plan_calendar_sync(&existing, &[&alert], AiSummaries::Disabled);
+        let plan = plan_calendar_sync(
+            &existing,
+            &[&alert],
+            AiSummaries::Disabled,
+            day("2024-06-01"),
+        );
 
         assert!(plan.to_create.is_empty());
         assert!(plan.to_update.is_empty(), "no rewrite expected");
@@ -1664,7 +1744,12 @@ mod test {
         let alert = make_alert("Red", "DELAY", None, None);
         let existing = make_existing(&alert.id, "event-1", None, Some("stale-hash"));
 
-        let plan = plan_calendar_sync(&existing, &[&alert], AiSummaries::Disabled);
+        let plan = plan_calendar_sync(
+            &existing,
+            &[&alert],
+            AiSummaries::Disabled,
+            day("2024-06-01"),
+        );
 
         assert_eq!(plan.to_update.len(), 1);
     }
@@ -1687,7 +1772,12 @@ mod test {
         let alert = make_alert("Red", "DELAY", None, None);
         let existing = HashMap::new();
 
-        let plan = plan_calendar_sync(&existing, &[&alert], AiSummaries::Enabled);
+        let plan = plan_calendar_sync(
+            &existing,
+            &[&alert],
+            AiSummaries::Enabled,
+            day("2024-06-01"),
+        );
 
         assert_eq!(plan.to_create.len(), 1);
         assert!(plan.to_update.is_empty());
@@ -1698,7 +1788,7 @@ mod test {
     fn test_plan_delete_stale_event() {
         let existing = make_existing("stale-alert", "event-99", Some("summary"), Some("hash"));
 
-        let plan = plan_calendar_sync(&existing, &[], AiSummaries::Enabled);
+        let plan = plan_calendar_sync(&existing, &[], AiSummaries::Enabled, day("2024-06-01"));
 
         assert!(plan.to_create.is_empty());
         assert!(plan.to_update.is_empty());
@@ -1722,6 +1812,7 @@ mod test {
                     event_id: "event-skip".to_owned(),
                     ai_summary: Some("summary".to_owned()),
                     state_hash: Some(skip_hash),
+                    all_day_start: None,
                 },
             ),
             (
@@ -1730,6 +1821,7 @@ mod test {
                     event_id: "event-update".to_owned(),
                     ai_summary: Some("old".to_owned()),
                     state_hash: Some("stale".to_owned()),
+                    all_day_start: None,
                 },
             ),
             (
@@ -1738,6 +1830,7 @@ mod test {
                     event_id: "event-stale".to_owned(),
                     ai_summary: Some("x".to_owned()),
                     state_hash: Some("h".to_owned()),
+                    all_day_start: None,
                 },
             ),
         ]
@@ -1747,6 +1840,7 @@ mod test {
             &existing,
             &[&alert_skip, &alert_update, &alert_create],
             AiSummaries::Enabled,
+            day("2024-06-01"),
         );
 
         assert_eq!(plan.to_create.len(), 1);
