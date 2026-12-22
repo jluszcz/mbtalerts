@@ -47,12 +47,20 @@ cheap, a permanently stale title is not.
 it only demands an `mbta_ai_summary` when a summarizer actually exists — otherwise an uncredentialed run rewrites every
 event on every pass, forever.
 
-**`create_event` must not be retried.** It POSTs with no idempotency key, so a 5xx arriving after Google committed the
-write would create a second event for the same alert — and since events are diffed through a map keyed by
-`mbta_alert_id`, one of the pair overwrites the other and the orphan is never updated or deleted again. It sits on the
-calendar forever. `query::send` enforces this by retrying idempotent methods only, which is why `update_event` (PUT) and
-`delete_event` (DELETE) do retry and `create_event` does not. Making creates retryable means giving them a
-client-supplied event id first.
+**Creates are idempotent only through `event_id`.** `query::send` retries idempotent methods only, so the POST in
+`create_event` is sent once; if its response is lost, the next run's create under the same id gets a 409 and overwrites
+the event instead of adding a second one. Events are diffed through a map keyed by `mbta_alert_id`, so a duplicate
+would be orphaned on the calendar forever. Changing how `event_id` is derived has that effect on every live event.
+
+**An open-ended alert's event must end after now.** `list_alert_events` asks for `timeMin=now`, so an event that has
+ended is invisible: it can't be skipped as unchanged or deleted. `event_times` ends these events at the close of the
+current Eastern day, and the first sync of the next day extends them through the 409 path. The rolling end date is
+deliberately not in `event_state_hash`: an event whose end is out of date is never listed, so there is no hash to
+compare.
+
+**A withdrawn open-ended alert keeps its event**, which simply stops being extended: it is the record of the days the
+alert covered. `plan_calendar_sync` recognizes these by their all-day start, and still deletes one that hasn't started
+yet, as it does any timed event whose alert is withdrawn before its end.
 
 ### Testing
 

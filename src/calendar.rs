@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, anyhow};
+use chrono::NaiveDate;
+use futures::future::{BoxFuture, FutureExt};
 use gcp_auth::{CustomServiceAccount, TokenProvider};
 use jluszcz_rust_utils::{query, ssm};
 use log::{debug, info, warn};
@@ -45,8 +47,15 @@ struct EventList {
 #[derive(Debug, Deserialize)]
 struct CalendarEvent {
     id: String,
+    start: Option<EventStart>,
     #[serde(rename = "extendedProperties")]
     extended_properties: Option<ExtendedProperties>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EventStart {
+    /// Set only on all-day events; timed ones carry `dateTime` instead.
+    date: Option<NaiveDate>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -186,7 +195,7 @@ impl CalendarClient {
     /// If that id can't be written either — Google purged the deleted event,
     /// or someone moved it to another calendar — the event is created under a
     /// Google-assigned id instead. Otherwise the alert would hit the same 409
-    /// on every run and stall the rest of its calendar's sync behind it.
+    /// on every run and never reach the calendar.
     async fn create_event(
         &self,
         calendar_id: &str,
@@ -196,7 +205,7 @@ impl CalendarClient {
     ) -> Result<()> {
         let events_url = format!("{CAL_API}/{calendar_id}/events");
         let event_id = event_id(calendar_id, alert);
-        let mut body = event_body(alert, summary, ai_summary_raw)?;
+        let mut body = event_body(alert, summary, ai_summary_raw, eastern_today())?;
         body["id"] = json!(event_id);
 
         match self
@@ -219,10 +228,7 @@ impl CalendarClient {
                     .send_authenticated(self.client.put(&event_url).json(&body))
                     .await
                 {
-                    Err(e)
-                        if is_status(&e, StatusCode::NOT_FOUND)
-                            || is_status(&e, StatusCode::GONE) =>
-                    {
+                    Err(e) if already_gone(&e) => {
                         warn!("Event {event_id} can't be restored ({e:#}); creating a new one");
                         if let Some(fields) = body.as_object_mut() {
                             fields.remove("id");
@@ -247,7 +253,7 @@ impl CalendarClient {
         ai_summary_raw: Option<&str>,
     ) -> Result<()> {
         let event_url = format!("{CAL_API}/{calendar_id}/events/{event_id}");
-        let body = event_body(alert, summary, ai_summary_raw)?;
+        let body = event_body(alert, summary, ai_summary_raw, eastern_today())?;
         self.send_authenticated(self.client.put(&event_url).json(&body))
             .await?;
         info!("Updated calendar event {event_id} for alert {}", alert.id);
@@ -256,9 +262,16 @@ impl CalendarClient {
 
     async fn delete_event(&self, calendar_id: &str, event_id: &str) -> Result<()> {
         let event_url = format!("{CAL_API}/{calendar_id}/events/{event_id}");
-        self.send_authenticated(self.client.delete(&event_url))
-            .await?;
-        info!("Deleted calendar event {event_id}");
+        match self
+            .send_authenticated(self.client.delete(&event_url))
+            .await
+        {
+            Err(e) if already_gone(&e) => info!("Calendar event {event_id} was already deleted"),
+            result => {
+                result?;
+                info!("Deleted calendar event {event_id}");
+            }
+        }
         Ok(())
     }
 }
@@ -439,10 +452,43 @@ fn line_prefix_for_alert(
     LinePrefixMode::Include
 }
 
+/// Whether a write failed because the event no longer exists. For a delete that
+/// is the outcome it wanted: a retried DELETE whose first response was lost, or
+/// an event someone removed by hand.
+fn already_gone(error: &anyhow::Error) -> bool {
+    is_status(error, StatusCode::NOT_FOUND) || is_status(error, StatusCode::GONE)
+}
+
+/// Runs every labelled write in order, even after one fails, so a single alert
+/// Google rejects can't hold back the rest of its calendar. Fails at the end,
+/// naming the writes that did.
+async fn run_all(writes: Vec<(String, BoxFuture<'_, Result<()>>)>) -> Result<()> {
+    let mut failures = Vec::new();
+    for (label, write) in writes {
+        if let Err(e) = write.await {
+            warn!("Failed to {label}: {e:#}");
+            failures.push(label);
+        }
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "{} write(s) failed: {}",
+            failures.len(),
+            failures.join(", ")
+        ))
+    }
+}
+
 struct ExistingEvent {
     event_id: String,
     ai_summary: Option<String>,
     state_hash: Option<String>,
+    /// The first day of an all-day event, which is how `event_times` renders an
+    /// alert with no known end. `None` for a timed event.
+    all_day_start: Option<NaiveDate>,
 }
 
 /// Whether a Bedrock summarizer is configured for this run.
@@ -471,6 +517,7 @@ fn plan_calendar_sync<'a>(
     existing_by_alert_id: &HashMap<String, ExistingEvent>,
     alerts: &[&'a Alert],
     ai_summaries: AiSummaries,
+    today: NaiveDate,
 ) -> SyncPlan<'a> {
     let mut to_create = Vec::new();
     let mut to_update = Vec::new();
@@ -501,6 +548,10 @@ fn plan_calendar_sync<'a>(
     let to_delete = existing_by_alert_id
         .iter()
         .filter(|(alert_id, _)| !seen.contains(*alert_id))
+        // An alert with no known end is over once it is withdrawn, so its event
+        // stays as the record of the days it covered. One that never started
+        // has nothing to record.
+        .filter(|(_, existing)| existing.all_day_start.is_none_or(|start| start > today))
         .map(|(_, existing)| existing.event_id.clone())
         .collect();
 
@@ -523,6 +574,7 @@ async fn sync_calendar(cal: &CalendarClient, calendar_id: &str, alerts: &[&Alert
                     event_id: event.id.clone(),
                     ai_summary: event.ai_summary().map(str::to_owned),
                     state_hash: event.alert_state_hash().map(str::to_owned),
+                    all_day_start: event.start.as_ref().and_then(|start| start.date),
                 },
             );
         }
@@ -534,33 +586,52 @@ async fn sync_calendar(cal: &CalendarClient, calendar_id: &str, alerts: &[&Alert
         AiSummaries::Disabled
     };
 
-    let plan = plan_calendar_sync(&existing_by_alert_id, alerts, ai_summaries);
+    let plan = plan_calendar_sync(&existing_by_alert_id, alerts, ai_summaries, eastern_today());
+
+    let mut writes: Vec<(String, BoxFuture<'_, Result<()>>)> = Vec::new();
 
     for alert in plan.to_create {
-        let line_prefix = line_prefix_for_alert(alert, calendar_id, &cal.config);
-        let summary = generate_or_fallback(cal.summarizer.as_ref(), alert, line_prefix).await;
-        cal.create_event(calendar_id, alert, &summary.display, summary.raw.as_deref())
-            .await?;
+        let write = async move {
+            let line_prefix = line_prefix_for_alert(alert, calendar_id, &cal.config);
+            let summary = generate_or_fallback(cal.summarizer.as_ref(), alert, line_prefix).await;
+            cal.create_event(calendar_id, alert, &summary.display, summary.raw.as_deref())
+                .await
+        };
+        writes.push((format!("create alert {}", alert.id), write.boxed()));
     }
 
     for (event_id, alert) in &plan.to_update {
-        let line_prefix = line_prefix_for_alert(alert, calendar_id, &cal.config);
-        let summary = generate_or_fallback(cal.summarizer.as_ref(), alert, line_prefix).await;
-        cal.update_event(
-            calendar_id,
-            event_id,
-            alert,
-            &summary.display,
-            summary.raw.as_deref(),
-        )
-        .await?;
+        let write = async move {
+            let line_prefix = line_prefix_for_alert(alert, calendar_id, &cal.config);
+            let summary = generate_or_fallback(cal.summarizer.as_ref(), alert, line_prefix).await;
+            cal.update_event(
+                calendar_id,
+                event_id,
+                alert,
+                &summary.display,
+                summary.raw.as_deref(),
+            )
+            .await
+        };
+        writes.push((format!("update alert {}", alert.id), write.boxed()));
     }
 
     for event_id in &plan.to_delete {
-        cal.delete_event(calendar_id, event_id).await?;
+        writes.push((
+            format!("delete event {event_id}"),
+            cal.delete_event(calendar_id, event_id).boxed(),
+        ));
     }
 
-    Ok(())
+    run_all(writes).await
+}
+
+/// Alerts are Eastern-time events; the UTC date would roll to tomorrow after
+/// ~7-8pm ET.
+fn eastern_today() -> NaiveDate {
+    chrono::Utc::now()
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive()
 }
 
 fn next_date(date: &str) -> Result<String> {
@@ -571,24 +642,24 @@ fn next_date(date: &str) -> Result<String> {
         .to_string())
 }
 
-fn event_times(start: Option<&str>, end: Option<&str>) -> Result<(Value, Value)> {
+fn event_times(start: Option<&str>, end: Option<&str>, today: NaiveDate) -> Result<(Value, Value)> {
     match (start, end) {
         (Some(s), Some(e)) => Ok((
             json!({ "dateTime": s, "timeZone": "America/New_York" }),
             json!({ "dateTime": e, "timeZone": "America/New_York" }),
         )),
         (Some(s), None) => {
-            // Open-ended alert: all-day event on the start date (end is exclusive in Google Calendar)
+            // Open-ended alert: all-day event from the start date through today
+            // (end is exclusive in Google Calendar). Ending it in the past would
+            // hide it from list_alert_events, whose timeMin is now, so every
+            // sync would write it again and none would delete it.
             let date = s.get(..10).unwrap_or(s);
-            Ok((json!({ "date": date }), json!({ "date": next_date(date)? })))
+            // ISO dates order as text.
+            let end = next_date(date)?.max(next_date(&today.to_string())?);
+            Ok((json!({ "date": date }), json!({ "date": end })))
         }
         _ => {
-            // Alerts are Eastern-time events; using the UTC date would roll to
-            // tomorrow after ~7-8pm ET.
-            let today = chrono::Utc::now()
-                .with_timezone(&chrono_tz::America::New_York)
-                .format("%Y-%m-%d")
-                .to_string();
+            let today = today.to_string();
             let tomorrow = next_date(&today)?;
             Ok((json!({ "date": today }), json!({ "date": tomorrow })))
         }
@@ -655,8 +726,13 @@ fn event_state_hash(alert: &Alert) -> String {
     hash.to_string()
 }
 
-fn event_body(alert: &Alert, summary: &str, ai_summary_raw: Option<&str>) -> Result<Value> {
-    let (start, end) = event_times(alert.period_start(), alert.period_end())?;
+fn event_body(
+    alert: &Alert,
+    summary: &str,
+    ai_summary_raw: Option<&str>,
+    today: NaiveDate,
+) -> Result<Value> {
+    let (start, end) = event_times(alert.period_start(), alert.period_end(), today)?;
 
     let mut private = serde_json::Map::new();
     private.insert("mbta_alert_source".to_owned(), json!("true"));
@@ -687,6 +763,7 @@ fn event_body(alert: &Alert, summary: &str, ai_summary_raw: Option<&str>) -> Res
 mod test {
     use super::*;
     use crate::summary::event_summary;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn make_alert(route: &str, effect: &str, start: Option<&str>, end: Option<&str>) -> Alert {
         Alert::builder()
@@ -704,6 +781,10 @@ mod test {
             .route(route)
             .effect(effect)
             .build()
+    }
+
+    fn day(date: &str) -> NaiveDate {
+        date.parse().unwrap()
     }
 
     // --- event_id ---
@@ -779,6 +860,59 @@ mod test {
         assert!(is_status(&error, StatusCode::CONFLICT));
     }
 
+    // --- already_gone ---
+
+    #[test]
+    fn test_deleting_a_missing_event_is_not_a_failure() {
+        assert!(already_gone(&http_error(StatusCode::NOT_FOUND)));
+        assert!(already_gone(&http_error(StatusCode::GONE)));
+    }
+
+    #[test]
+    fn test_other_delete_errors_are_failures() {
+        assert!(!already_gone(&http_error(StatusCode::FORBIDDEN)));
+        assert!(!already_gone(&anyhow!("transport error")));
+    }
+
+    // --- run_all ---
+
+    #[tokio::test]
+    async fn test_run_all_continues_past_a_failure() {
+        let ran = AtomicUsize::new(0);
+        let write = |result: Result<()>| {
+            let ran = &ran;
+            async move {
+                ran.fetch_add(1, Ordering::Relaxed);
+                result
+            }
+            .boxed()
+        };
+
+        let result = run_all(vec![
+            ("create a".to_owned(), write(Err(anyhow!("boom")))),
+            ("update b".to_owned(), write(Ok(()))),
+            ("delete c".to_owned(), write(Err(anyhow!("bang")))),
+            ("delete d".to_owned(), write(Ok(()))),
+        ])
+        .await;
+
+        assert_eq!(ran.load(Ordering::Relaxed), 4);
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("create a"), "{message}");
+        assert!(message.contains("delete c"), "{message}");
+        assert!(!message.contains("update b"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn test_run_all_succeeds_when_every_write_does() {
+        assert!(run_all(Vec::new()).await.is_ok());
+        assert!(
+            run_all(vec![("create a".to_owned(), async { Ok(()) }.boxed())])
+                .await
+                .is_ok()
+        );
+    }
+
     // --- next_date ---
 
     #[test]
@@ -813,6 +947,7 @@ mod test {
         let (start, end) = event_times(
             Some("2024-01-15T10:00:00-05:00"),
             Some("2024-01-15T22:00:00-05:00"),
+            day("2024-01-20"),
         )
         .unwrap();
         assert_eq!(
@@ -827,21 +962,39 @@ mod test {
 
     #[test]
     fn test_event_times_start_only_uses_date_format() {
-        let (start, end) = event_times(Some("2024-01-15T10:00:00-05:00"), None).unwrap();
+        let (start, end) =
+            event_times(Some("2024-01-15T10:00:00-05:00"), None, day("2024-01-15")).unwrap();
         assert_eq!(start, json!({ "date": "2024-01-15" }));
         assert_eq!(end, json!({ "date": "2024-01-16" }));
     }
 
     #[test]
     fn test_event_times_start_only_month_boundary() {
-        let (start, end) = event_times(Some("2024-03-31T08:00:00-04:00"), None).unwrap();
+        let (start, end) =
+            event_times(Some("2024-03-31T08:00:00-04:00"), None, day("2024-03-31")).unwrap();
         assert_eq!(start, json!({ "date": "2024-03-31" }));
         assert_eq!(end, json!({ "date": "2024-04-01" }));
     }
 
     #[test]
+    fn test_event_times_open_ended_alert_runs_through_today() {
+        let (start, end) =
+            event_times(Some("2024-01-15T10:00:00-05:00"), None, day("2024-01-20")).unwrap();
+        assert_eq!(start, json!({ "date": "2024-01-15" }));
+        assert_eq!(end, json!({ "date": "2024-01-21" }));
+    }
+
+    #[test]
+    fn test_event_times_open_ended_alert_starting_later_covers_its_start() {
+        let (start, end) =
+            event_times(Some("2024-01-15T10:00:00-05:00"), None, day("2024-01-10")).unwrap();
+        assert_eq!(start, json!({ "date": "2024-01-15" }));
+        assert_eq!(end, json!({ "date": "2024-01-16" }));
+    }
+
+    #[test]
     fn test_event_times_neither_returns_today_tomorrow() {
-        let (start, end) = event_times(None, None).unwrap();
+        let (start, end) = event_times(None, None, day("2024-06-01")).unwrap();
         assert!(start.get("date").is_some(), "start should have 'date' key");
         assert!(end.get("date").is_some(), "end should have 'date' key");
         // end date is day after start date
@@ -861,7 +1014,7 @@ mod test {
             Some("2024-06-01T23:00:00-04:00"),
         );
         let summary = event_summary(&alert, LinePrefixMode::Include);
-        let body = event_body(&alert, &summary, None).unwrap();
+        let body = event_body(&alert, &summary, None, day("2024-06-01")).unwrap();
         assert_eq!(body["summary"], "[Red Line] Test header");
     }
 
@@ -875,7 +1028,7 @@ mod test {
         );
         alert.attributes.header = "Red Line Braintree Branch: Delays of about 20 minutes due to a signal problem at Braintree.".to_owned();
         let summary = event_summary(&alert, LinePrefixMode::Include);
-        let body = event_body(&alert, &summary, None).unwrap();
+        let body = event_body(&alert, &summary, None, day("2024-06-01")).unwrap();
         assert_eq!(body["summary"], "[Red Line] Delay ~20 minutes");
     }
 
@@ -889,7 +1042,7 @@ mod test {
         );
         alert.attributes.header = "Blue Line: Delays of up to 20 minutes due to signal problem near Wonderland. Trains may stand by at stations.".to_owned();
         let summary = event_summary(&alert, LinePrefixMode::Include);
-        let body = event_body(&alert, &summary, None).unwrap();
+        let body = event_body(&alert, &summary, None, day("2024-06-01")).unwrap();
         assert_eq!(body["summary"], "[Blue Line] Delay ~20 minutes");
     }
 
@@ -902,7 +1055,7 @@ mod test {
             None,
         );
         let summary = event_summary(&alert, LinePrefixMode::Include);
-        let body = event_body(&alert, &summary, None).unwrap();
+        let body = event_body(&alert, &summary, None, day("2024-06-01")).unwrap();
         assert_eq!(body["summary"], "[Green Line] Test header");
     }
 
@@ -916,7 +1069,7 @@ mod test {
         );
         alert.attributes.header = "Due to severe weather, Subway, Bus, and Commuter Rail are operating on a reduced schedule. Ferry service is canceled.".to_owned();
         let summary = event_summary(&alert, LinePrefixMode::Include);
-        let body = event_body(&alert, &summary, None).unwrap();
+        let body = event_body(&alert, &summary, None, day("2024-06-01")).unwrap();
         assert_eq!(
             body["summary"],
             "[MBTA] Due to severe weather, Subway, Bus, and Commuter Rail are operating on a reduced schedule"
@@ -933,7 +1086,7 @@ mod test {
         );
         alert.attributes.header = "Red Line: Shuttle buses will replace service between Broadway and Ashmont this weekend.".to_owned();
         let summary = event_summary(&alert, LinePrefixMode::Include);
-        let body = event_body(&alert, &summary, None).unwrap();
+        let body = event_body(&alert, &summary, None, day("2024-06-01")).unwrap();
         assert_eq!(
             body["summary"],
             "[Red Line] Shuttle between Broadway and Ashmont"
@@ -950,7 +1103,7 @@ mod test {
         );
         alert.attributes.header = "Jackson Square: The stairway connecting the Jackson Sq lobby and the south end of the platform is closed until winter 2026. Use the stairway at the north end of the platform.".to_owned();
         let summary = event_summary(&alert, LinePrefixMode::Include);
-        let body = event_body(&alert, &summary, None).unwrap();
+        let body = event_body(&alert, &summary, None, day("2024-06-01")).unwrap();
         assert_eq!(
             body["summary"],
             "[Orange Line] Jackson Square: The stairway connecting the Jackson Sq lobby and the south end of the platform is closed until winter 2026"
@@ -967,7 +1120,7 @@ mod test {
         );
         alert.attributes.header = "Blue Line: Shuttle buses replacing service between Suffolk Downs and Maverick due to a power problem at Airport.".to_owned();
         let summary = event_summary(&alert, LinePrefixMode::Include);
-        let body = event_body(&alert, &summary, None).unwrap();
+        let body = event_body(&alert, &summary, None, day("2024-06-01")).unwrap();
         assert_eq!(
             body["summary"],
             "[Blue Line] Shuttle between Suffolk Downs and Maverick"
@@ -984,7 +1137,7 @@ mod test {
         );
         alert.attributes.header = "Red Line Ashmont Branch: Service between JFK/UMass and Ashmont will operate with two shuttle trains from April 10 - 30 to allow for critical track work.".to_owned();
         let summary = event_summary(&alert, LinePrefixMode::Include);
-        let body = event_body(&alert, &summary, None).unwrap();
+        let body = event_body(&alert, &summary, None, day("2024-06-01")).unwrap();
         assert_eq!(
             body["summary"],
             "[Red Line] Service change between JFK/UMass and Ashmont"
@@ -1102,7 +1255,7 @@ mod test {
             Some("2024-06-01T23:00:00-04:00"),
         );
         let summary = event_summary(&alert, LinePrefixMode::Include);
-        let body = event_body(&alert, &summary, None).unwrap();
+        let body = event_body(&alert, &summary, None, day("2024-06-01")).unwrap();
         assert_eq!(body["description"], "Test header\n\nTest description");
     }
 
@@ -1115,7 +1268,7 @@ mod test {
             Some("2024-06-01T23:00:00-04:00"),
         );
         let summary = event_summary(&alert, LinePrefixMode::Include);
-        let body = event_body(&alert, &summary, None).unwrap();
+        let body = event_body(&alert, &summary, None, day("2024-06-01")).unwrap();
         assert_eq!(
             body["start"],
             json!({ "dateTime": "2024-06-01T09:00:00-04:00", "timeZone": "America/New_York" })
@@ -1130,7 +1283,7 @@ mod test {
     fn test_event_body_dates_when_no_end() {
         let alert = make_alert("Red", "DELAY", Some("2024-06-01T09:00:00-04:00"), None);
         let summary = event_summary(&alert, LinePrefixMode::Include);
-        let body = event_body(&alert, &summary, None).unwrap();
+        let body = event_body(&alert, &summary, None, day("2024-06-01")).unwrap();
         assert_eq!(body["start"], json!({ "date": "2024-06-01" }));
         assert_eq!(body["end"], json!({ "date": "2024-06-02" }));
     }
@@ -1144,7 +1297,7 @@ mod test {
             Some("2024-06-01T23:00:00-04:00"),
         );
         let summary = event_summary(&alert, LinePrefixMode::Include);
-        let body = event_body(&alert, &summary, None).unwrap();
+        let body = event_body(&alert, &summary, None, day("2024-06-01")).unwrap();
         let private = &body["extendedProperties"]["private"];
         assert_eq!(private["mbta_alert_source"], "true");
         assert_eq!(private["mbta_alert_id"], "alert-42");
@@ -1159,7 +1312,13 @@ mod test {
             Some("2024-06-01T09:00:00-04:00"),
             Some("2024-06-01T23:00:00-04:00"),
         );
-        let body = event_body(&alert, "AI-generated title", Some("AI-generated title")).unwrap();
+        let body = event_body(
+            &alert,
+            "AI-generated title",
+            Some("AI-generated title"),
+            day("2024-06-01"),
+        )
+        .unwrap();
         let private = &body["extendedProperties"]["private"];
         assert_eq!(private["mbta_alert_source"], "true");
         assert_eq!(private["mbta_alert_id"], "alert-42");
@@ -1170,7 +1329,7 @@ mod test {
     fn test_event_body_no_period_falls_back_to_today() {
         let alert = make_alert_no_period("Orange", "SUSPENSION");
         let summary = event_summary(&alert, LinePrefixMode::Include);
-        let body = event_body(&alert, &summary, None).unwrap();
+        let body = event_body(&alert, &summary, None, day("2024-06-01")).unwrap();
         assert!(body["start"].get("date").is_some());
         assert!(body["end"].get("date").is_some());
     }
@@ -1352,6 +1511,7 @@ mod test {
         private.insert("mbta_alert_id".to_owned(), "alert-123".to_owned());
         let event = CalendarEvent {
             id: "event-1".to_owned(),
+            start: None,
             extended_properties: Some(ExtendedProperties {
                 private: Some(private),
             }),
@@ -1364,6 +1524,7 @@ mod test {
         let private = HashMap::new();
         let event = CalendarEvent {
             id: "event-1".to_owned(),
+            start: None,
             extended_properties: Some(ExtendedProperties {
                 private: Some(private),
             }),
@@ -1375,6 +1536,7 @@ mod test {
     fn test_calendar_event_alert_id_no_extended_properties() {
         let event = CalendarEvent {
             id: "event-1".to_owned(),
+            start: None,
             extended_properties: None,
         };
         assert_eq!(event.alert_id(), None);
@@ -1384,6 +1546,7 @@ mod test {
     fn test_calendar_event_alert_id_no_private() {
         let event = CalendarEvent {
             id: "event-1".to_owned(),
+            start: None,
             extended_properties: Some(ExtendedProperties { private: None }),
         };
         assert_eq!(event.alert_id(), None);
@@ -1403,9 +1566,49 @@ mod test {
                 event_id: event_id.to_owned(),
                 ai_summary: ai_summary.map(str::to_owned),
                 state_hash: hash.map(str::to_owned),
+                all_day_start: None,
             },
         )]
         .into()
+    }
+
+    // --- withdrawn alerts ---
+
+    fn plan_withdrawal(all_day_start: Option<NaiveDate>) -> Vec<String> {
+        let mut existing = make_existing("alert-42", "event-1", None, Some("hash"));
+        existing.get_mut("alert-42").unwrap().all_day_start = all_day_start;
+        plan_calendar_sync(&existing, &[], AiSummaries::Disabled, day("2024-06-05")).to_delete
+    }
+
+    #[test]
+    fn test_plan_keeps_a_withdrawn_open_ended_event_that_has_started() {
+        assert!(plan_withdrawal(Some(day("2024-06-01"))).is_empty());
+        assert!(plan_withdrawal(Some(day("2024-06-05"))).is_empty());
+    }
+
+    #[test]
+    fn test_plan_deletes_a_withdrawn_open_ended_event_that_never_started() {
+        assert_eq!(plan_withdrawal(Some(day("2024-06-06"))), vec!["event-1"]);
+    }
+
+    #[test]
+    fn test_plan_deletes_a_withdrawn_timed_event() {
+        assert_eq!(plan_withdrawal(None), vec!["event-1"]);
+    }
+
+    #[test]
+    fn test_event_list_reads_all_day_and_timed_starts() {
+        let list: EventList = serde_json::from_value(json!({ "items": [
+            { "id": "a", "start": { "date": "2024-06-01" } },
+            { "id": "b", "start": { "dateTime": "2024-06-01T09:00:00-04:00" } },
+        ]}))
+        .unwrap();
+        let dates: Vec<_> = list
+            .items
+            .iter()
+            .map(|event| event.start.as_ref().unwrap().date)
+            .collect();
+        assert_eq!(dates, vec![Some(day("2024-06-01")), None]);
     }
 
     // --- event_state_hash ---
@@ -1462,7 +1665,12 @@ mod test {
             Some(&current_hash),
         );
 
-        let plan = plan_calendar_sync(&existing, &[&alert], AiSummaries::Enabled);
+        let plan = plan_calendar_sync(
+            &existing,
+            &[&alert],
+            AiSummaries::Enabled,
+            day("2024-06-01"),
+        );
 
         assert!(plan.to_create.is_empty(), "no creates expected");
         assert!(plan.to_update.is_empty(), "no updates expected");
@@ -1479,7 +1687,12 @@ mod test {
             Some("stale-hash"),
         );
 
-        let plan = plan_calendar_sync(&existing, &[&alert], AiSummaries::Enabled);
+        let plan = plan_calendar_sync(
+            &existing,
+            &[&alert],
+            AiSummaries::Enabled,
+            day("2024-06-01"),
+        );
 
         assert!(plan.to_create.is_empty());
         assert_eq!(plan.to_update.len(), 1);
@@ -1495,7 +1708,12 @@ mod test {
         let current_hash = event_state_hash(&alert);
         let existing = make_existing(&alert.id, "event-1", None, Some(&current_hash));
 
-        let plan = plan_calendar_sync(&existing, &[&alert], AiSummaries::Enabled);
+        let plan = plan_calendar_sync(
+            &existing,
+            &[&alert],
+            AiSummaries::Enabled,
+            day("2024-06-01"),
+        );
 
         assert!(plan.to_create.is_empty());
         assert_eq!(plan.to_update.len(), 1);
@@ -1509,7 +1727,12 @@ mod test {
         let current_hash = event_state_hash(&alert);
         let existing = make_existing(&alert.id, "event-1", None, Some(&current_hash));
 
-        let plan = plan_calendar_sync(&existing, &[&alert], AiSummaries::Disabled);
+        let plan = plan_calendar_sync(
+            &existing,
+            &[&alert],
+            AiSummaries::Disabled,
+            day("2024-06-01"),
+        );
 
         assert!(plan.to_create.is_empty());
         assert!(plan.to_update.is_empty(), "no rewrite expected");
@@ -1521,7 +1744,12 @@ mod test {
         let alert = make_alert("Red", "DELAY", None, None);
         let existing = make_existing(&alert.id, "event-1", None, Some("stale-hash"));
 
-        let plan = plan_calendar_sync(&existing, &[&alert], AiSummaries::Disabled);
+        let plan = plan_calendar_sync(
+            &existing,
+            &[&alert],
+            AiSummaries::Disabled,
+            day("2024-06-01"),
+        );
 
         assert_eq!(plan.to_update.len(), 1);
     }
@@ -1532,7 +1760,7 @@ mod test {
         // so every event lands in to_update on every run.
         let alert = make_alert("Red", "DELAY", None, None);
 
-        let body = event_body(&alert, "Some summary", None).unwrap();
+        let body = event_body(&alert, "Some summary", None, day("2024-06-01")).unwrap();
         let private = &body["extendedProperties"]["private"];
 
         assert_eq!(private["mbta_alert_state_hash"], event_state_hash(&alert));
@@ -1544,7 +1772,12 @@ mod test {
         let alert = make_alert("Red", "DELAY", None, None);
         let existing = HashMap::new();
 
-        let plan = plan_calendar_sync(&existing, &[&alert], AiSummaries::Enabled);
+        let plan = plan_calendar_sync(
+            &existing,
+            &[&alert],
+            AiSummaries::Enabled,
+            day("2024-06-01"),
+        );
 
         assert_eq!(plan.to_create.len(), 1);
         assert!(plan.to_update.is_empty());
@@ -1555,7 +1788,7 @@ mod test {
     fn test_plan_delete_stale_event() {
         let existing = make_existing("stale-alert", "event-99", Some("summary"), Some("hash"));
 
-        let plan = plan_calendar_sync(&existing, &[], AiSummaries::Enabled);
+        let plan = plan_calendar_sync(&existing, &[], AiSummaries::Enabled, day("2024-06-01"));
 
         assert!(plan.to_create.is_empty());
         assert!(plan.to_update.is_empty());
@@ -1579,6 +1812,7 @@ mod test {
                     event_id: "event-skip".to_owned(),
                     ai_summary: Some("summary".to_owned()),
                     state_hash: Some(skip_hash),
+                    all_day_start: None,
                 },
             ),
             (
@@ -1587,6 +1821,7 @@ mod test {
                     event_id: "event-update".to_owned(),
                     ai_summary: Some("old".to_owned()),
                     state_hash: Some("stale".to_owned()),
+                    all_day_start: None,
                 },
             ),
             (
@@ -1595,6 +1830,7 @@ mod test {
                     event_id: "event-stale".to_owned(),
                     ai_summary: Some("x".to_owned()),
                     state_hash: Some("h".to_owned()),
+                    all_day_start: None,
                 },
             ),
         ]
@@ -1604,6 +1840,7 @@ mod test {
             &existing,
             &[&alert_skip, &alert_update, &alert_create],
             AiSummaries::Enabled,
+            day("2024-06-01"),
         );
 
         assert_eq!(plan.to_create.len(), 1);
