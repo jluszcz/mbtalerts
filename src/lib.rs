@@ -1,6 +1,6 @@
 use anyhow::Result;
-use jluszcz_rust_utils::cache::{CacheMode, dated_cache_path, try_cached_query};
-use log::{trace, warn};
+use jluszcz_rust_utils::cache::{CacheMode, dated_cache_path, try_cached_query_json};
+use log::warn;
 
 use crate::mbta::query_subway_alerts;
 use crate::types::{Alert, Alerts};
@@ -90,12 +90,7 @@ pub fn should_sync_alert(alert: &Alert) -> bool {
 pub async fn alerts(cache_mode: CacheMode) -> Result<Alerts> {
     let cache_path = dated_cache_path("alerts");
 
-    let response = try_cached_query(cache_mode, &cache_path, query_subway_alerts).await?;
-    trace!("{response}");
-
-    let alerts: Alerts = serde_json::from_str(&response)?;
-
-    Ok(alerts)
+    try_cached_query_json(cache_mode, &cache_path, query_subway_alerts).await
 }
 
 #[cfg(test)]
