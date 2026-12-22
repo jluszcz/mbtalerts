@@ -167,29 +167,33 @@ pub struct AlertSummary {
     pub display: String,
 }
 
+impl AlertSummary {
+    /// Titles `alert` with `raw`, or with [`event_summary`] when there is none.
+    pub fn new(raw: Option<String>, alert: &Alert, line_prefix: LinePrefixMode) -> Self {
+        let display = match &raw {
+            Some(raw) => apply_line_prefix(raw, alert, line_prefix),
+            None => event_summary(alert, line_prefix),
+        };
+        Self { raw, display }
+    }
+}
+
+/// The AI-generated title, without a line prefix. `None` when there is no
+/// summarizer or its call fails.
+pub async fn ai_summary(summarizer: Option<&BedrockSummarizer>, alert: &Alert) -> Option<String> {
+    summarizer?
+        .generate_summary(&alert.attributes.header)
+        .await
+        .inspect_err(|e| warn!("Bedrock inference failed for alert {}: {e:#}", alert.id))
+        .ok()
+}
+
 pub async fn generate_or_fallback(
     summarizer: Option<&BedrockSummarizer>,
     alert: &Alert,
     line_prefix: LinePrefixMode,
 ) -> AlertSummary {
-    if let Some(s) = summarizer {
-        match s.generate_summary(&alert.attributes.header).await {
-            Ok(raw) => {
-                let display = apply_line_prefix(&raw, alert, line_prefix);
-                return AlertSummary {
-                    raw: Some(raw),
-                    display,
-                };
-            }
-            Err(e) => {
-                warn!("Bedrock inference failed for alert {}: {e:#}", alert.id);
-            }
-        }
-    }
-    AlertSummary {
-        raw: None,
-        display: event_summary(alert, line_prefix),
-    }
+    AlertSummary::new(ai_summary(summarizer, alert).await, alert, line_prefix)
 }
 
 #[cfg(test)]
