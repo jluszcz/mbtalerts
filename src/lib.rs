@@ -85,6 +85,14 @@ const STATION_EFFECTS_TO_SKIP: &[&str] = &[
 /// the terminal output and calendar sync.
 pub fn should_sync_alert(alert: &Alert) -> bool {
     !STATION_EFFECTS_TO_SKIP.contains(&alert.attributes.effect.as_str())
+        && !is_parking_notice(alert)
+}
+
+/// The MBTA files parking promotions under the generic `NOTICE` effect, which
+/// also carries service notices, so the effect alone can't identify them.
+fn is_parking_notice(alert: &Alert) -> bool {
+    alert.attributes.effect == "NOTICE"
+        && alert.attributes.header.to_lowercase().contains("parking")
 }
 
 pub async fn alerts(cache_mode: CacheMode) -> Result<Alerts> {
@@ -295,6 +303,47 @@ mod test {
     #[test]
     fn test_should_sync_parking_issue_is_skipped() {
         assert!(!should_sync_alert(&make_alert_with_effect("PARKING_ISSUE")));
+    }
+
+    fn make_alert_with_header(effect: &str, header: &str) -> Alert {
+        Alert::builder()
+            .route("Red")
+            .effect(effect)
+            .header(header)
+            .build()
+    }
+
+    #[test]
+    fn test_should_sync_parking_notice_is_skipped() {
+        assert!(!should_sync_alert(&make_alert_with_header(
+            "NOTICE",
+            "Braintree Station notice: Premium parking is available at this location. \
+             You can buy premium passes and permits using SpotHero.",
+        )));
+    }
+
+    #[test]
+    fn test_should_sync_parking_notice_ignores_case() {
+        assert!(!should_sync_alert(&make_alert_with_header(
+            "NOTICE",
+            "Parking is available at Braintree.",
+        )));
+    }
+
+    #[test]
+    fn test_should_sync_other_notice_is_synced() {
+        assert!(should_sync_alert(&make_alert_with_header(
+            "NOTICE",
+            "Red Line trains will run on a holiday schedule.",
+        )));
+    }
+
+    #[test]
+    fn test_should_sync_service_alert_mentioning_parking_is_synced() {
+        assert!(should_sync_alert(&make_alert_with_header(
+            "SHUTTLE",
+            "Shuttle buses board in the Braintree parking lot.",
+        )));
     }
 
     #[test]
