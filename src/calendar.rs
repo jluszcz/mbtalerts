@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, anyhow};
 use chrono::NaiveDate;
-use futures::future::{BoxFuture, FutureExt};
+use futures::future::{BoxFuture, FutureExt, Shared};
 use gcp_auth::{CustomServiceAccount, TokenProvider};
 use jluszcz_rust_utils::{query, ssm};
 use log::{debug, info, warn};
@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 use crate::ai::BedrockSummarizer;
-use crate::summary::{LinePrefixMode, generate_or_fallback};
+use crate::summary::{AlertSummary, LinePrefixMode, ai_summary};
 use crate::types::{Alert, Alerts};
 use crate::{Line, canonical_line, should_sync_alert};
 
@@ -391,6 +391,11 @@ pub async fn sync_alerts(alerts: &Alerts, cal: &CalendarClient) -> Result<()> {
 
     let ids_by_alert = calendar_ids_by_alert(&sync_alerts, &cal.config);
 
+    let summaries = SharedSummaries::new(&sync_alerts, |alert| {
+        ai_summary(cal.summarizer.as_ref(), alert).boxed()
+    });
+    let summaries = &summaries;
+
     let tasks = calendar_ids.into_iter().map(|calendar_id| {
         let cal_alerts: Vec<&Alert> = sync_alerts
             .iter()
@@ -404,7 +409,7 @@ pub async fn sync_alerts(alerts: &Alerts, cal: &CalendarClient) -> Result<()> {
         async move {
             (
                 calendar_id,
-                sync_calendar(cal, calendar_id, &cal_alerts).await,
+                sync_calendar(cal, calendar_id, &cal_alerts, summaries).await,
             )
         }
     });
@@ -450,6 +455,44 @@ fn line_prefix_for_alert(
         }
     }
     LinePrefixMode::Include
+}
+
+/// One run's AI titles, each requested at most once however many calendars the
+/// alert is on.
+///
+/// Calendars sync concurrently, so what they share is the pending call rather
+/// than its result: a second calendar asking mid-call waits for the first's.
+/// The call starts when a calendar first asks, so an alert that needs no write
+/// costs none.
+///
+/// A failed call is shared too. Retrying it per calendar would spend another
+/// timeout of the Lambda's budget on a model that just failed, and the next run
+/// retries anyway because the event has no AI title.
+struct SharedSummaries<'a> {
+    by_alert_id: HashMap<&'a str, Shared<BoxFuture<'a, Option<String>>>>,
+}
+
+impl<'a> SharedSummaries<'a> {
+    fn new(
+        alerts: &[&'a Alert],
+        summarize: impl Fn(&'a Alert) -> BoxFuture<'a, Option<String>>,
+    ) -> Self {
+        Self {
+            by_alert_id: alerts
+                .iter()
+                .map(|alert| (alert.id.as_str(), summarize(alert).shared()))
+                .collect(),
+        }
+    }
+
+    /// Only the AI title is shared; the line prefix differs by calendar.
+    async fn get(&self, alert: &Alert, line_prefix: LinePrefixMode) -> AlertSummary {
+        let raw = match self.by_alert_id.get(alert.id.as_str()) {
+            Some(summary) => summary.clone().await,
+            None => None,
+        };
+        AlertSummary::new(raw, alert, line_prefix)
+    }
 }
 
 /// Whether a write failed because the event no longer exists. For a delete that
@@ -562,7 +605,12 @@ fn plan_calendar_sync<'a>(
     }
 }
 
-async fn sync_calendar(cal: &CalendarClient, calendar_id: &str, alerts: &[&Alert]) -> Result<()> {
+async fn sync_calendar(
+    cal: &CalendarClient,
+    calendar_id: &str,
+    alerts: &[&Alert],
+    summaries: &SharedSummaries<'_>,
+) -> Result<()> {
     let existing = cal.list_alert_events(calendar_id).await?;
 
     let mut existing_by_alert_id: HashMap<String, ExistingEvent> = HashMap::new();
@@ -593,7 +641,7 @@ async fn sync_calendar(cal: &CalendarClient, calendar_id: &str, alerts: &[&Alert
     for alert in plan.to_create {
         let write = async move {
             let line_prefix = line_prefix_for_alert(alert, calendar_id, &cal.config);
-            let summary = generate_or_fallback(cal.summarizer.as_ref(), alert, line_prefix).await;
+            let summary = summaries.get(alert, line_prefix).await;
             cal.create_event(calendar_id, alert, &summary.display, summary.raw.as_deref())
                 .await
         };
@@ -603,7 +651,7 @@ async fn sync_calendar(cal: &CalendarClient, calendar_id: &str, alerts: &[&Alert
     for (event_id, alert) in &plan.to_update {
         let write = async move {
             let line_prefix = line_prefix_for_alert(alert, calendar_id, &cal.config);
-            let summary = generate_or_fallback(cal.summarizer.as_ref(), alert, line_prefix).await;
+            let summary = summaries.get(alert, line_prefix).await;
             cal.update_event(
                 calendar_id,
                 event_id,
@@ -1196,6 +1244,87 @@ mod test {
             line_prefix_for_alert(&alert, "cal-default", &per_line_config()),
             LinePrefixMode::Include
         ));
+    }
+
+    // --- SharedSummaries ---
+
+    /// Titles a Red and Orange alert for the Red and default calendars at the
+    /// same time, with a summarizer that yields before replying `reply`, as a
+    /// network call would. Returns both titles and the number of calls made.
+    async fn summarize_for_two_calendars(
+        reply: Option<&str>,
+    ) -> (AlertSummary, AlertSummary, usize) {
+        let mut config = per_line_config();
+        if let CalendarConfig::PerLine { map, .. } = &mut config {
+            map.remove(&Line::Orange);
+        }
+        let alert = make_alert_multi_route(&["Red", "Orange"], "DELAY");
+        let calls = AtomicUsize::new(0);
+        let summaries = SharedSummaries::new(&[&alert], |_| {
+            async {
+                calls.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+                reply.map(str::to_owned)
+            }
+            .boxed()
+        });
+
+        let title = |calendar_id| {
+            summaries.get(&alert, line_prefix_for_alert(&alert, calendar_id, &config))
+        };
+        let (red, default) = futures::join!(title("cal-red"), title("cal-default"));
+
+        (red, default, calls.load(Ordering::Relaxed))
+    }
+
+    #[tokio::test]
+    async fn test_shared_summaries_call_once_for_an_alert_on_two_calendars() {
+        let (red, default, calls) = summarize_for_two_calendars(Some("Signal Problem")).await;
+
+        assert_eq!(calls, 1);
+        assert_eq!(red.raw.as_deref(), Some("Signal Problem"));
+        assert_eq!(default.raw.as_deref(), Some("Signal Problem"));
+        assert_eq!(red.display, "Signal Problem");
+        assert!(default.display.starts_with('['), "{}", default.display);
+        assert!(
+            default.display.ends_with("] Signal Problem"),
+            "{}",
+            default.display
+        );
+    }
+
+    #[tokio::test]
+    async fn test_shared_summaries_share_a_failed_call() {
+        let (red, default, calls) = summarize_for_two_calendars(None).await;
+
+        assert_eq!(calls, 1);
+        assert!(red.raw.is_none());
+        assert!(default.raw.is_none());
+        assert_eq!(red.display, "Test header");
+        assert!(
+            default.display.ends_with("] Test header"),
+            "{}",
+            default.display
+        );
+    }
+
+    #[tokio::test]
+    async fn test_shared_summaries_call_only_for_requested_alerts() {
+        let written = make_alert("Red", "DELAY", None, None);
+        let unchanged = make_alert_no_period("Red", "DELAY");
+        let called = std::sync::Mutex::new(Vec::new());
+        let summaries = SharedSummaries::new(&[&written, &unchanged], |alert| {
+            async {
+                called.lock().unwrap().push(alert.id.clone());
+                None
+            }
+            .boxed()
+        });
+        assert!(called.lock().unwrap().is_empty());
+
+        summaries.get(&written, LinePrefixMode::Omit).await;
+
+        assert_eq!(*called.lock().unwrap(), [written.id.as_str()]);
     }
 
     // --- event_description ---
