@@ -32,7 +32,8 @@ whole header is shown, since an AI title is not a substring of it.
 | `-v` | Enable debug logging |
 | `-vv` | Enable trace logging |
 
-By default, responses are cached daily in the OS temp directory and reused on subsequent runs.
+By default, responses are cached daily in the OS temp directory and reused on subsequent runs. `--sync-calendar` always
+queries the API, so the calendar never reflects an earlier response.
 
 ## Calendars
 - [Red Line](https://calendar.google.com/calendar/embed?src=03be1370866d53605030267cef3ac085d61a22792b521cc1e9619baa35c99ce4%40group.calendar.google.com&ctz=America%2FNew_York)

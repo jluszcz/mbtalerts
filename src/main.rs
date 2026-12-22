@@ -20,7 +20,7 @@ struct RawArgs {
     #[command(flatten)]
     verbosity: VerbosityArgs,
 
-    /// Query remote services instead of using cached values.
+    /// Query remote services instead of using cached values. Implied by --sync-calendar.
     #[arg(short = 'n', long)]
     no_cache: bool,
 
@@ -36,13 +36,15 @@ struct Args {
     sync_calendar: bool,
 }
 
-fn parse_args() -> Args {
-    let raw = RawArgs::parse();
-
-    Args {
-        verbosity: raw.verbosity.into(),
-        cache_mode: (!raw.no_cache).into(),
-        sync_calendar: raw.sync_calendar,
+impl From<RawArgs> for Args {
+    fn from(raw: RawArgs) -> Self {
+        Self {
+            verbosity: raw.verbosity.into(),
+            // Syncing from an earlier response would write stale alerts to the
+            // calendar and delete the events of any that began since.
+            cache_mode: (!raw.no_cache && !raw.sync_calendar).into(),
+            sync_calendar: raw.sync_calendar,
+        }
     }
 }
 
@@ -111,7 +113,7 @@ async fn print_alerts(alerts: &Alerts, summarizer: Option<&BedrockSummarizer>) {
 async fn main() -> anyhow::Result<()> {
     tls::install_default_provider();
 
-    let args = parse_args();
+    let args = Args::from(RawArgs::parse());
     set_up_logger(APP_NAME, module_path!(), args.verbosity)?;
     debug!("{args:?}");
 
@@ -139,6 +141,27 @@ mod test {
             .effect(effect)
             .period(start, end)
             .build()
+    }
+
+    // --- cache mode ---
+
+    fn cache_mode(args: &[&str]) -> CacheMode {
+        let args = std::iter::once(APP_NAME).chain(args.iter().copied());
+        Args::from(RawArgs::try_parse_from(args).unwrap()).cache_mode
+    }
+
+    #[test]
+    fn test_printing_uses_the_cache_unless_told_not_to() {
+        assert!(matches!(cache_mode(&[]), CacheMode::Enabled));
+        assert!(matches!(cache_mode(&["--no-cache"]), CacheMode::Disabled));
+    }
+
+    #[test]
+    fn test_calendar_sync_never_uses_the_cache() {
+        assert!(matches!(
+            cache_mode(&["--sync-calendar"]),
+            CacheMode::Disabled
+        ));
     }
 
     // --- format_dt ---
